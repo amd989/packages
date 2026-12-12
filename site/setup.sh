@@ -61,7 +61,15 @@ setup_apt() {
   esac
 
   BOOT_KEY=/usr/share/keyrings/alejandro-md-bootstrap.asc
-  BOOT_SRC=/etc/apt/sources.list.d/alejandro-md-bootstrap.sources
+  # The same path alejandro-md-keyring manages, so its postinst replaces this
+  # definition rather than adding a second one. Two sources for one repository
+  # with different Signed-By values make apt refuse to read any source at all,
+  # which breaks hooks that run during the install, and every later apt call
+  # if this script is run again on a configured machine.
+  SRC=/etc/apt/sources.list.d/alejandro-md.sources
+
+  # Left behind by earlier versions of this script when they hit that conflict.
+  rm -f /etc/apt/sources.list.d/alejandro-md-bootstrap.sources
 
   echo "Fetching the signing key"
   mkdir -p /usr/share/keyrings
@@ -70,7 +78,7 @@ setup_apt() {
 
   # apt reads an armored key directly when the file is named .asc, so this
   # needs no gnupg just to dearmor it.
-  cat > "$BOOT_SRC" <<EOF
+  cat > "$SRC" <<EOF
 Types: deb
 URIs: $BASE/deb
 Suites: $SUITE
@@ -78,18 +86,20 @@ Components: main
 Architectures: $ARCH
 Signed-By: $BOOT_KEY
 EOF
-  chmod 0644 "$BOOT_SRC"
+  chmod 0644 "$SRC"
 
   echo "Updating package lists"
-  apt-get update -o Dir::Etc::sourcelist="$BOOT_SRC" \
+  apt-get update -o Dir::Etc::sourcelist="$SRC" \
                  -o Dir::Etc::sourceparts="-" \
                  -o APT::Get::List-Cleanup="0"
 
   echo "Installing alejandro-md-keyring"
-  apt-get install -y alejandro-md-keyring
+  # --reinstall so the postinst rewrites the source even when the package is
+  # already present. It has no effect on a first install.
+  apt-get install -y --reinstall alejandro-md-keyring
 
-  # The package now owns the key and the source file.
-  rm -f "$BOOT_SRC" "$BOOT_KEY"
+  # The source now points at the key the package owns.
+  rm -f "$BOOT_KEY"
   apt-get update
 
   echo
