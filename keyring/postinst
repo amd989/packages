@@ -53,15 +53,24 @@ EOF
 
     # Retire the per-project source files from before the move to
     # packages.alejandro.md, so apt does not report duplicate or dead sources.
+    # The name ends in .disabled because apt skips that extension silently and
+    # prints a notice on every run for one it does not know.
+    RETIRED=replaced-by-alejandro-md-keyring
     for legacy in mariner3d mariner lcd4linux-ax206 mediasmartserverd \
                   mediasmartserver unifi-gateway infrafi infrafid; do
       for ext in list sources; do
         old="/etc/apt/sources.list.d/${legacy}.${ext}"
         if [ -f "$old" ] && grep -qE 'amd989\.github\.io|ppa\.l9o\.dev' "$old" 2>/dev/null; then
-          mv "$old" "${old}.replaced-by-alejandro-md-keyring"
+          mv "$old" "${old}.${RETIRED}.disabled"
           echo "alejandro-md-keyring: retired stale source $old" >&2
         fi
       done
+    done
+
+    # Versions up to 1.0.1 left the .disabled off.
+    for old in /etc/apt/sources.list.d/*."$RETIRED"; do
+      [ -f "$old" ] || continue
+      mv "$old" "${old}.disabled"
     done
 
     # The old channels each installed their own keyring under a project
