@@ -72,7 +72,7 @@ Two notes on what the per-project workflows got wrong and this one does not:
 | `projects/*.json` | the registry of projects allowed to publish here |
 | `keyring/` | the `alejandro-md-keyring` deb, for apt |
 | `rpm/` | the `alejandro-md-release` rpm, for dnf |
-| `tools/` | the opkg index generator |
+| `tools/` | the opkg index generator, and the checks for published packages |
 | `keys/` | public halves of the OpenWrt signing keys |
 | `site/` | landing page and `setup.sh`, uploaded to the bucket root |
 | `.github/workflows/publish.yaml` | the publisher |
@@ -225,6 +225,21 @@ Deb uploads go pool first, then indices, then a pruning pass over the pool,
 and rpm the same way with packages before `repodata`. A client that runs
 `apt update` or `dnf makecache` partway through a publish sees a consistent
 set either way, which is what avoids `Hash Sum mismatch`.
+
+Cloudflare caches packages by name, so a published rpm is never replaced:
+
+- `alejandro-md-release` and `alejandro-md-keyring` are built on every run, but
+  a version that is already published is kept. If its content changed, the run
+  says so and fails at the end. Raise `Release` in
+  `rpm/alejandro-md-release.spec` or the number in `keyring/VERSION`.
+- A project rpm that is already published is not signed again. Rebuilding a
+  release under the same version does not replace it; release a new version.
+
+Indexes, keys and `setup.sh` do change under a fixed name. They are uploaded
+with `Cache-Control: no-cache`. A Cloudflare cache rule with its own edge TTL
+would override that header, so none should match them. After the upload the run
+downloads the indexes and the packages it published, and fails if Cloudflare
+serves something else. It checks from one Cloudflare location only.
 
 Each suite carries one version of each package per architecture. reprepro's
 `Limit` field would keep more, but it needs 5.4.0 and Debian ships
