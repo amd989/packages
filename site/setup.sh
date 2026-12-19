@@ -177,28 +177,58 @@ EOF
 setup_openwrt() {
   require_root
 
+  # Through a temporary file, so a failed download leaves a key that is
+  # already installed alone.
+  TMPKEY="$(mktemp)"
+
   if command -v apk >/dev/null 2>&1; then
-    LINE="$BASE/openwrt/apk"
-    if ! grep -qF "$LINE" /etc/apk/repositories 2>/dev/null; then
-      echo "$LINE" >> /etc/apk/repositories
+    FEED="$BASE/openwrt/apk/packages.adb"
+    LIST=/etc/apk/repositories.d/customfeeds.list
+    KEY=/etc/apk/keys/alejandro-md.pem
+
+    echo "Installing the signing key"
+    fetch_to "$BASE/openwrt-apk.pem" "$TMPKEY" \
+      || die "Could not download $BASE/openwrt-apk.pem"
+    mkdir -p /etc/apk/keys /etc/apk/repositories.d
+    cat "$TMPKEY" > "$KEY"
+    rm -f "$TMPKEY"
+    # A firmware upgrade keeps the feed list but not the key, and apk would
+    # then refuse the feed. opkg keeps its keys by itself.
+    if ! grep -qxF "$KEY" /etc/sysupgrade.conf 2>/dev/null; then
+      echo "$KEY" >> /etc/sysupgrade.conf
     fi
-    apk update --allow-untrusted || apk update
+
+    # Earlier versions of this script added the bare directory. apk takes that
+    # for an Alpine repository, finds no index in it, and fails every update.
+    for f in /etc/apk/repositories "$LIST"; do
+      if [ -f "$f" ]; then
+        sed -i "\\|^$BASE/openwrt/apk/*\$|d" "$f"
+      fi
+    done
+    # OpenWrt has no such file of its own, so it goes if that line was all of it.
+    [ -s /etc/apk/repositories ] || rm -f /etc/apk/repositories
+
+    if ! grep -qxF "$FEED" "$LIST" 2>/dev/null; then
+      echo "$FEED" >> "$LIST"
+    fi
+    apk update || die "The feed is configured, but apk update failed. See above."
     echo
-    echo "Done. Run: apk add --allow-untrusted unifi-gateway"
+    echo "Done. Run: apk add unifi-gateway"
   else
+    echo "Installing the signing key"
+    fetch_to "$BASE/openwrt-ipk.pub" "$TMPKEY" \
+      || die "Could not download $BASE/openwrt-ipk.pub"
+    opkg-key add "$TMPKEY"
+    rm -f "$TMPKEY"
+
     FEED="src/gz alejandro-md $BASE/openwrt/ipk"
     if ! grep -qF "alejandro-md" /etc/opkg/customfeeds.conf 2>/dev/null; then
       echo "$FEED" >> /etc/opkg/customfeeds.conf
     fi
-    opkg update
+    opkg update || die "The feed is configured, but opkg update failed. See above."
     echo
     echo "Done. Run: opkg install unifi-gateway"
   fi
-
-  echo
-  echo "Note: this feed is unsigned. OpenWrt verifies feeds with usign keys,"
-  echo "not the OpenPGP key used for the deb and rpm channels, so installs"
-  echo "may need --allow-untrusted (apk) or --nogpgcheck (opkg)."
 }
 
 # -------------------------------------------------------------- dispatch

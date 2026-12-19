@@ -18,3 +18,7 @@ check*.txt
 check*.log
 apk-index.log
 apk-rejected.txt
+
+# private halves of the OpenWrt signing keys, which live in the secrets only
+*.sec
+openwrt-apk.key
