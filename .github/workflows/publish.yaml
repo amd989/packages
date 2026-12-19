@@ -837,7 +837,8 @@ jobs:
               if [ -f "$f" ]; then echo "$f"; fi
             done
             if [ -f openwrt/ipk/Packages.sig ]; then find openwrt/ipk -name 'Packages*'; fi
-            find publish-site -type f
+            # Not the landing page: Cloudflare adds a script to HTML.
+            find publish-site -type f ! -name '*.html'
             for dir in deb/pool rpm-repo/packages pkg-repo openwrt/ipk openwrt/apk; do
               if [ -d "$dir" ]; then
                 find "$dir" -type f | awk -F/ 'NR==FNR {want[$0]; next} $NF in want' this-run.txt -
