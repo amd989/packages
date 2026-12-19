@@ -41,14 +41,18 @@ artifact, never the only copy of a binary.
 | apt | `/deb` | reprepro | yes, OpenPGP |
 | dnf / yum | `/rpm` | createrepo_c | yes, OpenPGP |
 | FreeBSD pkg | `/pkg` | `pkg repo` in a FreeBSD VM | no |
-| OpenWrt opkg | `/openwrt/ipk` | `tools/mkopkg-index.sh` | no |
-| OpenWrt apk | `/openwrt/apk` | apk-tools in a container | no |
+| OpenWrt opkg | `/openwrt/ipk` | `tools/mkopkg-index.sh` | yes, usign |
+| OpenWrt apk | `/openwrt/apk` | apk-tools in a container | yes, EC key |
 
-`pkg` and OpenWrt verify repositories with their own key formats, RSA
-fingerprints and usign respectively, neither of which is OpenPGP. Signing
-them would mean a second and third key that no existing install trusts, so
-they are served unsigned, which is what the per-project repositories did
-too. The setup script says so out loud rather than leaving it implicit.
+OpenWrt does not read OpenPGP, and a stock install refuses an unsigned feed,
+so each OpenWrt feed has a key of its own: `opkg` (up to 24.10) checks
+`Packages.sig` with usign, and `apk` (25.12 and later) checks an EC signature
+inside `packages.adb`. Only the index is signed. It carries the hash of every
+package, so the packages need no signature and no `--allow-untrusted`.
+
+FreeBSD `pkg` also has its own key format, RSA fingerprints, and that channel
+is still served unsigned. The setup script says so out loud rather than
+leaving it implicit.
 
 Two notes on what the per-project workflows got wrong and this one does not:
 
@@ -69,6 +73,7 @@ Two notes on what the per-project workflows got wrong and this one does not:
 | `keyring/` | the `alejandro-md-keyring` deb, for apt |
 | `rpm/` | the `alejandro-md-release` rpm, for dnf |
 | `tools/` | the opkg index generator |
+| `keys/` | public halves of the OpenWrt signing keys |
 | `site/` | landing page and `setup.sh`, uploaded to the bucket root |
 | `.github/workflows/publish.yaml` | the publisher |
 
@@ -76,7 +81,7 @@ Published layout:
 
 ```
 packages.alejandro.md/
-  index.html  setup.sh  gpg.key
+  index.html  setup.sh  gpg.key  openwrt-ipk.pub  openwrt-apk.pem
   deb/dists/{bookworm,trixie,stable}/main/binary-{amd64,arm64,armhf,armel}/
   deb/pool/main/...
   rpm/packages/  rpm/repodata/
@@ -156,6 +161,8 @@ Set on this repository only:
 | `R2_ACCESS_KEY_ID` | R2 API token id, scoped to the two buckets below |
 | `R2_SECRET_ACCESS_KEY` | R2 API token secret |
 | `GPG_PRIVATE_KEY` | armored private key for `7802971A833983DD60CD4C1F68A66E3B0EA6F825` |
+| `USIGN_PRIVATE_KEY` | usign private key for `keys/openwrt-ipk.pub`, no passphrase |
+| `APK_PRIVATE_KEY` | PEM private key (EC, prime256v1) for `keys/openwrt-apk.pem`, no passphrase |
 
 Buckets:
 
@@ -172,6 +179,35 @@ The signing fingerprint is pinned in the workflow. If `GPG_PRIVATE_KEY` is
 missing, or imports to any other key, the job fails rather than re-signing
 the repository with something existing installs will reject. The
 per-project workflows silently generated a throwaway RSA key in that case.
+
+The OpenWrt keys are pinned by their public halves in `keys/`. If one of
+those secrets is missing or does not match, that feed stays as it was last
+published, every other channel is published, and the run fails at the end.
+
+### Creating the OpenWrt keys
+
+Once, on a machine with Docker and `gh`, from a checkout of this repository.
+The private keys stay outside it:
+
+```
+mkdir -m 700 ~/openwrt-keys
+docker run --rm -v ~/openwrt-keys:/k -w /k alpine:3.23 sh -ec '
+  apk add -q signify openssl
+  umask 077
+  signify -G -n -c "packages.alejandro.md opkg" -p openwrt-ipk.pub -s openwrt-ipk.sec
+  openssl ecparam -name prime256v1 -genkey -noout -out openwrt-apk.key
+  openssl pkey -in openwrt-apk.key -pubout -out openwrt-apk.pem'
+
+gh secret set USIGN_PRIVATE_KEY -R amd989/packages < ~/openwrt-keys/openwrt-ipk.sec
+gh secret set APK_PRIVATE_KEY -R amd989/packages < ~/openwrt-keys/openwrt-apk.key
+
+mkdir -p keys
+install -m 644 ~/openwrt-keys/openwrt-ipk.pub ~/openwrt-keys/openwrt-apk.pem keys/
+```
+
+Commit `keys/`, back up the two private keys somewhere safe, then delete
+`~/openwrt-keys`. GitHub does not give a secret back. Replacing a key later
+means every router has to run `setup.sh` again.
 
 ## Running it
 
@@ -207,5 +243,5 @@ starts from an empty database and re-derives every suite from the projects'
 GitHub Releases. The rpm, pkg and OpenWrt channels have no database at all
 and are rebuilt from the releases on every run.
 
-The only thing not reproducible from elsewhere is the signing key. It expires
-2030-01-01.
+The only things not reproducible from elsewhere are the signing keys. The
+OpenPGP key expires 2030-01-01; the OpenWrt keys do not expire.

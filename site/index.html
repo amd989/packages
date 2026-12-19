@@ -116,24 +116,28 @@ sudo apt update</code></pre>
         <td>OpenWrt opkg</td>
         <td><code>/openwrt/ipk</code></td>
         <td>all</td>
-        <td>no</td>
+        <td>yes, own key</td>
       </tr>
       <tr>
         <td>OpenWrt apk</td>
         <td><code>/openwrt/apk</code></td>
         <td>all</td>
-        <td>no</td>
+        <td>yes, own key</td>
       </tr>
     </tbody>
   </table>
   <p>
-    FreeBSD <code>pkg</code> and OpenWrt verify with their own key formats,
-    neither of which is OpenPGP, so those two channels are served unsigned
-    rather than signed with a second key nobody has trusted.
+    OpenWrt does not read OpenPGP, so its feeds are signed with keys of their
+    own: <a href="@@BASE_URL@@/openwrt-ipk.pub">/openwrt-ipk.pub</a> for
+    <code>opkg</code> and
+    <a href="@@BASE_URL@@/openwrt-apk.pem">/openwrt-apk.pem</a> for
+    <code>apk</code>. <code>setup.sh</code> installs the right one. FreeBSD
+    <code>pkg</code> also has its own key format, and that channel is served
+    unsigned.
   </p>
 
   <h2>Signing key</h2>
-  <p>Every index and package here is signed with:</p>
+  <p>Every apt and dnf index and package here is signed with:</p>
   <pre class="fpr"><code>7802 971A 8339 83DD 60CD  4C1F 68A6 6E3B 0EA6 F825</code></pre>
   <p>The armored public key is at <a href="@@BASE_URL@@/gpg.key">/gpg.key</a>.</p>
 

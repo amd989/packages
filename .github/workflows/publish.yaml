@@ -89,7 +89,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            reprepro rclone jq createrepo-c rpm binutils gzip
+            reprepro rclone jq createrepo-c rpm binutils gzip signify-openbsd openssl
 
       - name: Check R2 access
         run: |
@@ -226,6 +226,64 @@ jobs:
               echo "has_$fmt=false" >> "$GITHUB_OUTPUT"
             fi
           done
+
+      # OpenWrt does not read OpenPGP: opkg wants a usign signature and apk an
+      # EC one, so each feed has a key of its own. The public halves are pinned
+      # in keys/, because installed routers trust exactly those. A feed whose
+      # key is missing or different is left as it was last published while the
+      # other channels go out, and the last step then fails the run.
+      - name: Check the OpenWrt signing keys
+        id: openwrt_keys
+        if: steps.targets.outputs.has_ipk == 'true' || steps.targets.outputs.has_apk == 'true'
+        env:
+          HAS_IPK: ${{ steps.targets.outputs.has_ipk }}
+          HAS_APK: ${{ steps.targets.outputs.has_apk }}
+          USIGN_PRIVATE_KEY: ${{ secrets.USIGN_PRIVATE_KEY }}
+          APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/openwrt-keys"
+          mkdir -p "$keys"
+
+          leave_out() {
+            echo "::error::$2 The OpenWrt $1 feed was left as it is."
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$HAS_IPK" = "true" ]; then
+            # signify is the tool usign reimplements, and Ubuntu packages it.
+            # The newline matters: it refuses a key without one, and secrets
+            # are stored without it.
+            printf '%s\n' "$USIGN_PRIVATE_KEY" > "$keys/usign.sec"
+            echo probe > "$keys/probe"
+            if [ -z "$USIGN_PRIVATE_KEY" ]; then
+              leave_out ipk "USIGN_PRIVATE_KEY is not set."
+            elif [ ! -f keys/openwrt-ipk.pub ]; then
+              leave_out ipk "keys/openwrt-ipk.pub is missing, so there is no key to check USIGN_PRIVATE_KEY against."
+            elif ! signify-openbsd -S -s "$keys/usign.sec" -m "$keys/probe" -x "$keys/probe.sig" </dev/null; then
+              leave_out ipk "USIGN_PRIVATE_KEY is not a usable usign key without a passphrase."
+            elif ! signify-openbsd -V -q -p keys/openwrt-ipk.pub -m "$keys/probe" -x "$keys/probe.sig"; then
+              leave_out ipk "USIGN_PRIVATE_KEY does not match the published key keys/openwrt-ipk.pub. Refusing to re-sign with a different key."
+            else
+              echo "ipk=ready" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+          if [ "$HAS_APK" = "true" ]; then
+            printf '%s\n' "$APK_PRIVATE_KEY" > "$keys/apk.pem"
+            if [ -z "$APK_PRIVATE_KEY" ]; then
+              leave_out apk "APK_PRIVATE_KEY is not set."
+            elif [ ! -f keys/openwrt-apk.pem ]; then
+              leave_out apk "keys/openwrt-apk.pem is missing, so there is no key to check APK_PRIVATE_KEY against."
+            elif ! actual=$(openssl pkey -in "$keys/apk.pem" -passin pass: -pubout); then
+              leave_out apk "APK_PRIVATE_KEY is not a usable PEM key without a passphrase."
+            elif [ "$actual" != "$(openssl pkey -pubin -in keys/openwrt-apk.pem -pubout)" ]; then
+              leave_out apk "APK_PRIVATE_KEY does not match the published key keys/openwrt-apk.pem. Refusing to re-sign with a different key."
+            else
+              echo "apk=ready" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Restore reprepro state
         env:
@@ -504,7 +562,7 @@ jobs:
           fi
 
       - name: Build the OpenWrt ipk feed
-        if: steps.targets.outputs.has_ipk == 'true'
+        if: steps.openwrt_keys.outputs.ipk == 'ready'
         run: |
           set -euo pipefail
           mkdir -p openwrt/ipk
@@ -512,10 +570,18 @@ jobs:
             --checksum --include "*.ipk" || true
           find incoming -path '*/ipk/*.ipk' -exec cp {} openwrt/ipk/ \;
           ./tools/mkopkg-index.sh openwrt/ipk
+
+          # opkg fetches Packages.gz but checks the signature against the
+          # unpacked list. The .ipk files need no signature of their own: the
+          # list carries their SHA256.
+          if [ -f openwrt/ipk/Packages ]; then
+            signify-openbsd -S -s "$RUNNER_TEMP/openwrt-keys/usign.sec" \
+              -m openwrt/ipk/Packages -x openwrt/ipk/Packages.sig
+          fi
           ls -la openwrt/ipk
 
       - name: Build the OpenWrt apk feed
-        if: steps.targets.outputs.has_apk == 'true'
+        if: steps.openwrt_keys.outputs.apk == 'ready'
         run: |
           set -euo pipefail
           mkdir -p openwrt/apk
@@ -523,33 +589,35 @@ jobs:
           find incoming -path '*/apk/*.apk' -exec cp {} openwrt/apk/ ';'
 
           # apk indexing needs apk-tools, which Ubuntu does not package.
-          # alpine:edge carries apk-tools 3, whose "mkndx" writes the v3
-          # index OpenWrt 25.12 expects; "index" is the v2 fallback.
+          # alpine:edge carries apk-tools 3, whose "mkndx" writes and signs
+          # the v3 index OpenWrt 25.12 expects.
           #
           # Each package is indexed on its own first, so a file that is not
           # a real apk is named and skipped instead of taking the feed down.
-          # unifi-gateway currently ships one: a single gzip member holding
-          # only .PKGINFO and the install scripts, with no payload at all.
-          docker run --rm -v "$PWD/openwrt/apk:/feed" -w /feed alpine:edge sh -c '
+          # unifi-gateway shipped some up to 0.5.1: a single gzip member
+          # holding only .PKGINFO and the install scripts, with no payload.
+          #
+          # --allow-untrusted is for the packages, which the projects do not
+          # sign; mkndx refuses them otherwise. Routers do not need it: the
+          # index is signed and carries the hash of every package.
+          docker run --rm --network none \
+            -v "$PWD/openwrt/apk:/feed" \
+            -v "$RUNNER_TEMP/openwrt-keys/apk.pem:/apk.pem:ro" \
+            -w /feed alpine:edge sh -c '
             set -e
-            if apk mkndx --help >/dev/null 2>&1; then
-              MK=mkndx; OUT=packages.adb; PROBE=/tmp/probe.adb
-            else
-              MK=index; OUT=APKINDEX.tar.gz; PROBE=/tmp/probe.tar.gz
-            fi
             usable=""
             for f in *.apk; do
               [ -e "$f" ] || continue
-              if apk $MK --output "$PROBE" "$f" >/dev/null 2>&1; then
+              if apk mkndx --allow-untrusted --output /tmp/probe.adb "$f" >/dev/null 2>&1; then
                 usable="$usable $f"
               else
                 echo "REJECT $f"
               fi
-              rm -f "$PROBE"
+              rm -f /tmp/probe.adb
             done
             if [ -n "$usable" ]; then
-              apk $MK --output "$OUT" $usable
-              echo "INDEXED $MK"
+              apk mkndx --allow-untrusted --sign-key /apk.pem --output packages.adb $usable
+              echo "INDEXED"
             else
               echo "NOINDEX"
             fi
@@ -634,6 +702,10 @@ jobs:
         run: |
           mkdir -p publish-site
           cp site/index.html site/setup.sh gpg.key publish-site/
+          # setup.sh installs these on OpenWrt.
+          for key in keys/openwrt-ipk.pub keys/openwrt-apk.pem; do
+            if [ -f "$key" ]; then cp "$key" publish-site/; fi
+          done
           sed -i "s|@@BASE_URL@@|${PUBLIC_BASE_URL}|g" \
             publish-site/index.html publish-site/setup.sh
 
@@ -661,12 +733,12 @@ jobs:
             rclone sync pkg-repo "r2:${R2_PUBLIC_BUCKET}/pkg" --checksum --transfers 8 -v
           fi
 
-          if [ -d openwrt/ipk ]; then
+          # Only with a signed index. Syncing a tree that has none would publish
+          # a feed the routers refuse, or delete a working one.
+          if [ -f openwrt/ipk/Packages.sig ]; then
             rclone sync openwrt/ipk "r2:${R2_PUBLIC_BUCKET}/openwrt/ipk" --checksum -v
           fi
-          # Only with an index. Syncing a tree that has none would publish a
-          # feed apk cannot read, or delete a working one.
-          if [ -f openwrt/apk/packages.adb ] || [ -f openwrt/apk/APKINDEX.tar.gz ]; then
+          if [ -f openwrt/apk/packages.adb ]; then
             rclone sync openwrt/apk "r2:${R2_PUBLIC_BUCKET}/openwrt/apk" --checksum -v
           fi
 
@@ -696,6 +768,13 @@ jobs:
             echo "| deb | ${{ steps.targets.outputs.has_deb }} |"
             echo "| rpm | ${{ steps.targets.outputs.has_rpm }} |"
             echo "| pkg | ${{ steps.targets.outputs.has_pkg }} |"
-            echo "| ipk | ${{ steps.targets.outputs.has_ipk }} |"
-            echo "| apk | ${{ steps.targets.outputs.has_apk }} |"
+            echo "| ipk | ${{ steps.openwrt_keys.outputs.ipk == 'ready' }} |"
+            echo "| apk | ${{ steps.openwrt_keys.outputs.apk == 'ready' }} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Last, so that everything else is already published by now.
+      - name: Fail if an OpenWrt feed was left out
+        if: steps.openwrt_keys.outputs.failed == 'true'
+        run: |
+          echo "::error::An OpenWrt feed was not published. See the step 'Check the OpenWrt signing keys'."
+          exit 1
