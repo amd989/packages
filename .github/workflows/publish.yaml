@@ -64,6 +64,10 @@ jobs:
       # two buckets, so the bucket-existence probe has to be skipped.
       RCLONE_CONFIG_R2_ACL: private
       RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+      # rclone 1.60 asks for the object version it just wrote, which R2 answers
+      # with NotImplemented. The upload itself is fine, but every one counts as
+      # failed and only the retry, finding nothing left to do, hides it.
+      RCLONE_CONFIG_R2_NO_HEAD: "true"
 
     steps:
       - uses: actions/checkout@v4
@@ -127,8 +131,11 @@ jobs:
             exit 1
           fi
 
+          # Written the way the upload step writes indexes, so a flag this
+          # rclone or R2 does not accept fails here and not halfway through.
           echo probe > r2-probe.txt
-          if ! rclone copyto r2-probe.txt "r2:${R2_PUBLIC_BUCKET}/.r2-write-probe" 2>r2.err; then
+          if ! rclone copyto r2-probe.txt "r2:${R2_PUBLIC_BUCKET}/.r2-write-probe" \
+               --ignore-times --header-upload "Cache-Control: no-cache" 2>r2.err; then
             reason=$(grep -m1 -E 'ERROR|Denied|NoSuch|Forbidden|Failed' r2.err || grep -m1 . r2.err || echo 'unknown error')
             echo "::error::Cannot write to the R2 bucket '${R2_PUBLIC_BUCKET}': $reason"
             exit 1
@@ -393,6 +400,40 @@ jobs:
           find rpmbuild/RPMS -name '*.rpm' -exec cp {} staging/bootstrap-rpm/ ';'
           ls -la staging/bootstrap-rpm
 
+          # Every build has different bytes, and Cloudflare caches packages by
+          # name. Publishing a new build under a published version makes dnf
+          # download the old file, find that it does not match the index, and
+          # give up. So a version that is already published is used as it is.
+          # It comes from the bucket, not from the public URL.
+          mkdir -p staging/published
+          published() {  # $1 bucket directory, $2 file name
+            rc=0
+            rclone copy "r2:${R2_PUBLIC_BUCKET}/$1" staging/published --checksum --include "/$2" || rc=$?
+            # 3 is "directory not found": nothing has been published yet.
+            [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || return "$rc"
+          }
+          keep_published() {  # $1 the new build, $2 where its version is set
+            old="staging/published/$(basename "$1")"
+            if [ ! -f "$old" ]; then
+              echo "$(basename "$1") is new"
+              return 0
+            fi
+            if ./tools/same-content.sh "$1" "$old"; then
+              echo "$(basename "$1") is already published"
+            else
+              echo "::error::$(basename "$1") has changed, but that version is already published. The published one was kept. Raise the version in $2."
+              echo "VERSION_NOT_RAISED=true" >> "$GITHUB_ENV"
+            fi
+            cp "$old" "$1"
+          }
+
+          rpm_file=$(echo staging/bootstrap-rpm/*.rpm)
+          deb_file=$(echo staging/bootstrap-deb/*.deb)
+          published rpm/packages "$(basename "$rpm_file")"
+          published deb/pool/main/a/alejandro-md-keyring "$(basename "$deb_file")"
+          keep_published "$rpm_file" rpm/alejandro-md-release.spec
+          keep_published "$deb_file" keyring/VERSION
+
       - name: Build the deb repository
         if: steps.targets.outputs.has_deb == 'true'
         run: |
@@ -473,11 +514,31 @@ jobs:
           # Unlike the deb side there is no incremental database, so the rpm
           # tree is rebuilt from what the releases currently hold. The weekly
           # reconciliation run is what keeps every project present.
-          rclone copy "r2:${R2_PUBLIC_BUCKET}/rpm/packages" rpm-repo/packages \
-            --checksum || echo "no existing rpm packages"
+          # A failed restore must stop here: the packages it missed would be
+          # signed again below and published with different bytes.
+          rc=0
+          rclone copy "r2:${R2_PUBLIC_BUCKET}/rpm/packages" rpm-repo/packages --checksum || rc=$?
+          if [ "$rc" -eq 3 ]; then
+            echo "no existing rpm packages"
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::Could not restore the published rpm packages."
+            exit 1
+          fi
 
-          find incoming -path '*/rpm/*.rpm' -exec cp {} rpm-repo/packages/ \;
-          cp staging/bootstrap-rpm/*.rpm rpm-repo/packages/
+          # What is published stays. The release assets are unsigned, so
+          # copying them over the published files would sign them again, and a
+          # new signature means different bytes under a name that Cloudflare
+          # may have cached. Signing leaves the header digest alone, so that
+          # tells a real rebuild from the same package.
+          header_digest() { rpm -qp --nosignature --qf '%{SHA256HEADER}' "$1"; }
+          while read -r f; do
+            published="rpm-repo/packages/$(basename "$f")"
+            if [ ! -f "$published" ]; then
+              cp "$f" "$published"
+            elif [ "$(header_digest "$f")" != "$(header_digest "$published")" ]; then
+              echo "::warning::$(basename "$f") was rebuilt under a version that is already published. The published one was kept; release a new version to replace it."
+            fi
+          done < <(find incoming -path '*/rpm/*.rpm'; find staging/bootstrap-rpm -name '*.rpm')
 
           # The old per-project workflows wrote a detached .asc beside each
           # rpm, which dnf ignores: gpgcheck reads the signature embedded in
@@ -713,39 +774,85 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Indexes, keys and setup.sh change under a fixed name, so Cloudflare
+          # must not keep them: an old Packages.gz beside a new Packages.sig
+          # fails the signature check. --ignore-times uploads them every time,
+          # because a file that did not change would otherwise keep the headers
+          # it was first uploaded with.
+          FIXED_NAME=(--ignore-times --header-upload "Cache-Control: no-cache")
+
+          # For a directory that holds both packages and their index: packages
+          # first, then the index that names them, then the pruning.
+          publish_flat() {  # $1 local directory, $2 bucket directory, $3 index files
+            rclone copy "$1" "r2:${R2_PUBLIC_BUCKET}/$2" --checksum --transfers 8 -v --exclude "/$3"
+            rclone copy "$1" "r2:${R2_PUBLIC_BUCKET}/$2" "${FIXED_NAME[@]}" -v --include "/$3"
+            rclone sync "$1" "r2:${R2_PUBLIC_BUCKET}/$2" --checksum --transfers 8 -v
+          }
+
           if [ -d deb/pool ]; then
             # Order matters. New pool files must exist before the indices that
             # reference them, and pruning must happen only after the indices
             # have stopped referencing the old ones. Otherwise a client that
             # updates mid-publish gets a hash sum mismatch or a 404.
             rclone copy deb/pool  "r2:${R2_PUBLIC_BUCKET}/deb/pool"  --checksum --transfers 8 -v
-            rclone sync deb/dists "r2:${R2_PUBLIC_BUCKET}/deb/dists" --checksum --transfers 8 -v
+            rclone sync deb/dists "r2:${R2_PUBLIC_BUCKET}/deb/dists" "${FIXED_NAME[@]}" --transfers 8 -v
             rclone sync deb/pool  "r2:${R2_PUBLIC_BUCKET}/deb/pool"  --checksum --transfers 8 -v
           fi
 
           if [ -d rpm-repo ]; then
             rclone copy rpm-repo/packages "r2:${R2_PUBLIC_BUCKET}/rpm/packages" --checksum --transfers 8 -v
-            rclone sync rpm-repo/repodata "r2:${R2_PUBLIC_BUCKET}/rpm/repodata" --checksum -v
+            rclone sync rpm-repo/repodata "r2:${R2_PUBLIC_BUCKET}/rpm/repodata" "${FIXED_NAME[@]}" -v
             rclone sync rpm-repo/packages "r2:${R2_PUBLIC_BUCKET}/rpm/packages" --checksum --transfers 8 -v
           fi
 
           if [ -d pkg-repo ]; then
-            rclone sync pkg-repo "r2:${R2_PUBLIC_BUCKET}/pkg" --checksum --transfers 8 -v
+            publish_flat pkg-repo pkg "{meta,meta.conf,data.pkg,packagesite.pkg}"
           fi
 
           # Only with a signed index. Syncing a tree that has none would publish
           # a feed the routers refuse, or delete a working one.
           if [ -f openwrt/ipk/Packages.sig ]; then
-            rclone sync openwrt/ipk "r2:${R2_PUBLIC_BUCKET}/openwrt/ipk" --checksum -v
+            publish_flat openwrt/ipk openwrt/ipk "Packages*"
           fi
           if [ -f openwrt/apk/packages.adb ]; then
-            rclone sync openwrt/apk "r2:${R2_PUBLIC_BUCKET}/openwrt/apk" --checksum -v
+            publish_flat openwrt/apk openwrt/apk packages.adb
           fi
 
-          rclone copy publish-site "r2:${R2_PUBLIC_BUCKET}" --checksum -v
+          rclone copy publish-site "r2:${R2_PUBLIC_BUCKET}" "${FIXED_NAME[@]}" -v
 
       - name: Save reprepro state
         run: rclone sync ./db "r2:${R2_STATE_BUCKET}/reprepro-db" --checksum -v
+
+      # After the state is saved, so a stale cache cannot cost the database.
+      - name: Check what Cloudflare serves
+        run: |
+          set -euo pipefail
+
+          # Everything with a fixed name, and the packages of this run.
+          find incoming staging/bootstrap-deb staging/bootstrap-rpm -type f -printf '%f\n' | sort -u > this-run.txt
+          {
+            if [ -d deb/dists ]; then find deb/dists -type f; fi
+            if [ -d rpm-repo ]; then find rpm-repo/repodata -type f; fi
+            for f in pkg-repo/meta pkg-repo/meta.conf pkg-repo/data.pkg pkg-repo/packagesite.pkg openwrt/apk/packages.adb; do
+              if [ -f "$f" ]; then echo "$f"; fi
+            done
+            if [ -f openwrt/ipk/Packages.sig ]; then find openwrt/ipk -name 'Packages*'; fi
+            find publish-site -type f
+            for dir in deb/pool rpm-repo/packages pkg-repo openwrt/ipk openwrt/apk; do
+              if [ -d "$dir" ]; then
+                find "$dir" -type f | awk -F/ 'NR==FNR {want[$0]; next} $NF in want' this-run.txt -
+              fi
+            done
+          } | sort -u | while read -r f; do
+            case "$f" in
+              rpm-repo/*)     echo "$f rpm/${f#rpm-repo/}" ;;
+              pkg-repo/*)     echo "$f pkg/${f#pkg-repo/}" ;;
+              publish-site/*) echo "$f ${f#publish-site/}" ;;
+              *)              echo "$f $f" ;;
+            esac
+          done > published.txt
+
+          ./tools/check-published.sh "$PUBLIC_BASE_URL" < published.txt
 
       - name: Summary
         if: always()
@@ -773,6 +880,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Last, so that everything else is already published by now.
+      - name: Fail if a bootstrap package needs a new version
+        if: env.VERSION_NOT_RAISED == 'true'
+        run: |
+          echo "::error::A bootstrap package changed without a new version. See the step 'Build the bootstrap packages'."
+          exit 1
+
       - name: Fail if an OpenWrt feed was left out
         if: steps.openwrt_keys.outputs.failed == 'true'
         run: |

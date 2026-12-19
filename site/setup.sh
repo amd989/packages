@@ -140,7 +140,9 @@ EOF
   $PM -y install alejandro-md-release
 
   rm -f /etc/yum.repos.d/alejandro-md-bootstrap.repo
-  $PM -q makecache >/dev/null 2>&1 || true
+  # dnf keeps the key for repomd.xml apart from the rpm keyring and would ask
+  # about it on the first run. It is the key imported above.
+  $PM -q -y makecache >/dev/null 2>&1 || true
 
   echo
   echo "Done. $BASE is configured."
