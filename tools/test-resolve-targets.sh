@@ -31,6 +31,23 @@ echo '[{"tagName":"b7","isPrerelease":false,"publishedAt":"2026-12-22T10:00:00Z"
 check "reconcile with no newer pre-release publishes stable only" '{"name":"gameshell-os","suites":["gameshell"],"tag":"b7"}' amd989/GameShell-OS ""
 echo '[{"tagName":"b2","isPrerelease":true,"publishedAt":"2026-12-22T10:00:00Z"}]' > "$T/list"
 check "before the first promoted build only testing" '{"name":"gameshell-os-testing","suites":["gameshell-testing"],"tag":"b2"}' amd989/GameShell-OS ""
+# gh failing: a named tag must never fall through to stable; the reconciliation skips the project and goes on
+cat > "$T/gh-broken" <<'GH'
+#!/bin/sh
+echo "HTTP 502" >&2
+exit 1
+GH
+chmod +x "$T/gh-broken"
+if (cd "$HERE" && GH="$T/gh-broken" sh tools/resolve-targets.sh amd989/GameShell-OS b9 >"$T/out" 2>/dev/null); then
+	echo "not ok - a failed lookup of a tag publishes nothing"; failed=1
+elif [ -s "$T/out" ]; then echo "not ok - a failed lookup of a tag publishes nothing"; failed=1
+else echo "ok - a failed lookup of a tag publishes nothing"; fi
+got=$(cd "$HERE" && GH="$T/gh-broken" sh tools/resolve-targets.sh "" "" 2>/dev/null | jq -r .name | sort | tr '\n' ' ')
+case "$got" in
+	*gameshell*) echo "not ok - reconcile skips a project whose releases cannot be read"; failed=1 ;;
+	*infrafi*) echo "ok - reconcile skips a project whose releases cannot be read" ;;
+	*) echo "not ok - reconcile skips a project whose releases cannot be read ($got)"; failed=1 ;;
+esac
 if (cd "$HERE" && sh tools/resolve-targets.sh someone/else "" >/dev/null 2>&1); then echo "not ok - an unregistered repo is refused"; failed=1
 else echo "ok - an unregistered repo is refused"; fi
 exit $failed

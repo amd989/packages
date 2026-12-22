@@ -38,14 +38,20 @@ $p
 EOF2
 	}
 	if [ -n "$REQ_TAG" ]; then
-		if [ "$("$GH" release view "$REQ_TAG" -R "$repo" --json isPrerelease -q .isPrerelease)" = true ]; then
-			testing "$REQ_TAG"
-		else
-			stable "$REQ_TAG"
-		fi
+		# never guess: a build that cannot be told a pre-release must not reach the stable suite
+		pre=$("$GH" release view "$REQ_TAG" -R "$repo" --json isPrerelease -q .isPrerelease) || pre=""
+		case "$pre" in
+			true) testing "$REQ_TAG" ;;
+			false) stable "$REQ_TAG" ;;
+			*) echo "::error::cannot tell whether $repo $REQ_TAG is a pre-release; nothing published for it." >&2; exit 1 ;;
+		esac
 		continue
 	fi
-	list=$("$GH" release list -R "$repo" --limit 20 --json tagName,isPrerelease,publishedAt)
+	# the reconciliation goes on for the other projects when this one's releases cannot be read, as for one with none
+	if ! list=$("$GH" release list -R "$repo" --limit 20 --json tagName,isPrerelease,publishedAt); then
+		echo "::warning::cannot list the releases of $repo; it is left as it is this time." >&2
+		continue
+	fi
 	full=$(jq -r '[.[] | select(.isPrerelease | not)] | sort_by(.publishedAt) | last | .tagName // ""' <<EOF2
 $list
 EOF2
