@@ -93,6 +93,17 @@ packages.alejandro.md/
 under that codename, so every source file already on a user's machine asks
 for it. New installs get the release-specific suite.
 
+## Testing suites
+
+A project can name `testing_suites` next to `suites` in its `projects/*.json`
+(GameShell OS: `gameshell-testing` and `gameshell`). A GitHub pre-release of
+that project goes to its testing suites, a full release to its suites, so
+promoting a build is unticking "pre-release" on it. The weekly reconciliation
+publishes its latest full release to `suites` and, when the newest
+pre-release is newer, that one to `testing_suites`. `tools/resolve-targets.sh`
+decides this; `tools/test-resolve-targets.sh` checks it with a pretend `gh`.
+Projects without `testing_suites` publish exactly as before.
+
 ## Bootstrapping a machine
 
 ```
