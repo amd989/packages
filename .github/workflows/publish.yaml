@@ -205,21 +205,11 @@ jobs:
               ;;
           esac
 
-          # A dispatch can only publish for a project registered in projects/.
-          # Without this check, anyone able to fire the event could inject
-          # packages from a repository of their own.
-          if [ -n "$REQ_REPO" ]; then
-            if ! jq -e -s --arg r "$REQ_REPO" 'any(.[]; .repo == $r)' projects/*.json >/dev/null; then
-              echo "::error::$REQ_REPO is not registered in projects/. Add it there first."
-              exit 1
-            fi
-            jq -c -s --arg r "$REQ_REPO" --arg t "$REQ_TAG" \
-              '.[] | select(.repo == $r) | {name, repo, suites, formats, tag: $t}' \
-              projects/*.json > targets.jsonl
-          else
-            jq -c -s '.[] | {name, repo, suites, formats, tag: ""}' \
-              projects/*.json > targets.jsonl
-          fi
+          # A dispatch can only publish for a project registered in projects/:
+          # without that check, anyone able to fire the event could inject
+          # packages from a repository of their own. The script also sends a
+          # pre-release of a project with testing_suites to those suites.
+          sh tools/resolve-targets.sh "$REQ_REPO" "$REQ_TAG" > targets.jsonl
 
           echo "publishing:"
           cat targets.jsonl
@@ -350,7 +340,9 @@ jobs:
               echo "$repo: latest release is $tag"
             fi
 
-            slug=$(echo "$repo" | tr '/' '_')
+            # By target name, not by repository: a project with testing suites
+            # can publish two releases in one run.
+            slug=$(jq -r '.name' <<<"$target")
             for fmt in $(jq -r '.formats[]' <<<"$target"); do
               dest="incoming/$slug/$fmt"
               mkdir -p "$dest"
@@ -443,7 +435,7 @@ jobs:
           while read -r target; do
             [ -n "$target" ] || continue
             repo=$(jq -r '.repo' <<<"$target")
-            slug=$(echo "$repo" | tr '/' '_')
+            slug=$(jq -r '.name' <<<"$target")
             dir="incoming/$slug/deb"
             [ -d "$dir" ] || continue
 
@@ -494,7 +486,7 @@ jobs:
 
           # The keyring goes into every suite. Skip suites that already carry
           # this version, so a re-run or a reconciliation pass is not an error.
-          for suite in $(jq -r -s 'map(.suites[]) | unique | .[]' projects/*.json); do
+          for suite in $(jq -r -s 'map(.suites[], (.testing_suites // [])[]) | unique | .[]' projects/*.json); do
             if $RP list "$suite" alejandro-md-keyring | grep -q "${KEYRING_VERSION}"; then
               echo "keyring ${KEYRING_VERSION} already in $suite"
             else

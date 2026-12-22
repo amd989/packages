@@ -1,0 +1,7 @@
+{
+  "name": "gameshell-os",
+  "repo": "amd989/GameShell-OS",
+  "suites": ["gameshell"],
+  "testing_suites": ["gameshell-testing"],
+  "formats": ["deb"]
+}

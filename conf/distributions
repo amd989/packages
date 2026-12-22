@@ -28,3 +28,19 @@ Architectures: amd64 arm64 armhf armel
 Components: main
 Description: Compatibility suite for sources written before the move to packages.alejandro.md
 SignWith: 7802971A833983DD60CD4C1F68A66E3B0EA6F825
+
+Origin: alejandro.md
+Label: Alejandro Mora Packages
+Codename: gameshell
+Architectures: armhf
+Components: main
+Description: GameShell OS, builds the owner has tried (promoted from gameshell-testing)
+SignWith: 7802971A833983DD60CD4C1F68A66E3B0EA6F825
+
+Origin: alejandro.md
+Label: Alejandro Mora Packages
+Codename: gameshell-testing
+Architectures: armhf
+Components: main
+Description: GameShell OS, every build, not tried yet
+SignWith: 7802971A833983DD60CD4C1F68A66E3B0EA6F825
